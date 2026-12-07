@@ -170,3 +170,12 @@ Lessons so far:
 - novamac 128 px on a T4 (WebGPU): GPU live 8.9 -> 1.27 GB (1.1 GB of it the jit plan), loop 82 -> 81 s, same
   final state. 32 px on wasm: 1723 -> 958 s, peak RSS 3.62 -> 3.23 GB, final state byte-identical to 0.1.36.
   Test workload hashes identical to 0.1.36 on wasm and WebGPU.
+
+## 2026-12-07: same Wasm rounding on every CPU, published as 0.1.38
+
+- Patch `wasm-exact-madd`: Wasm reductions of products used `f32x4.relaxed_madd`, which an engine may fuse or
+  not depending on the CPU, so two workers could round the same slice differently. Now plain mul then add,
+  exact IEEE everywhere. Opt back in with `globalThis.__jaxRelaxedMadd = true`.
+- Cost: novamac 16 px on Wasm (laptop), 75.4 -> 76.1 s end to end (noise). Results change in the last bits
+  only (final positions vs Python 2.36e-6 -> 2.44e-6 of chain spread).
+- WebGPU unchanged (Wasm code generation only).
