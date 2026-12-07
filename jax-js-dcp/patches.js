@@ -266,7 +266,10 @@ function dcpFlush(device) {` });
           for (const exe of pending) exe.updateRc(+outputs.length - 1);
           const prevPending = [...new Set(args.flatMap((x) => x.#pending))];
           for (const exe of prevPending) exe.updateRc(+outputs.length);
-          pending.splice(0, 0, ...prevPending);
+          // not splice(0, 0, ...prevPending): a long list overflows the call stack (x86 FFT port at 32 px)
+          const tail = pending.splice(0);
+          for (const exe of prevPending) pending.push(exe);
+          for (const exe of tail) pending.push(exe);
         }` });
   /* jit-plan (CUDA-graph-style): an eager jitted call gives its intermediates (allocated and freed inside the
      program) fixed buffers, planned once per program with reuse by liveness, so every kernel's bind group is the
