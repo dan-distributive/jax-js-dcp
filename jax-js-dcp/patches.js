@@ -951,5 +951,13 @@ async function runWithCacheAsync(cache, key2, thunk) {
         /* eager-prepare` });
   P.push({ name: 'jit-const-share-map', prelude: `var dcpConstShare = new Map();
 ` });
+  /* wasm-exact-madd: wasm reductions of products used f32x4.relaxed_madd, which the engine may fuse or not
+     depending on the CPU, so the same slice could round differently on two workers. Plain mul then add is
+     IEEE-exact everywhere. Opt back in with globalThis.__jaxRelaxedMadd = true */
+  P.push({ name: 'wasm-exact-madd', find: `  const useRelaxedMadd = hasWasmFeature("relaxed-madd") && re?.op === "Add" && tune.exp.dtype === "float32" && tune.exp.op === "Mul";
+  const cg = new CodeGenerator();
+  cg.memory.import("env", "memory");`, replace: `  const useRelaxedMadd = globalThis.__jaxRelaxedMadd === true && hasWasmFeature("relaxed-madd") && re?.op === "Add" && tune.exp.dtype === "float32" && tune.exp.op === "Mul";
+  const cg = new CodeGenerator();
+  cg.memory.import("env", "memory");` });
   return P;
 };
