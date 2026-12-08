@@ -1,0 +1,108 @@
+/**
+ * @file    scatter-det.inc.js
+ *          Deterministic float32 scatter-add for WebGPU. jax-js adds every update into the output with an
+ *          atomic compare-and-swap loop, so the order of the float additions (and the result bits) depends on
+ *          which threads win: the novamac 128 px sampler gave a different chain every run (notes/PARITY.md in
+ *          novamac-dcp). Five passes instead, all in integers until the last: clear per-output counts; count
+ *          the updates landing on each output; exclusive prefix sum into offsets (one workgroup); place each
+ *          update's index in its output's slot range; per output, sort the range by update index and add from
+ *          0 in that order (XLA CPU's order: updates in index order). Scratch buffers live in their own bind
+ *          group (dcpScratch, made once per executable). Old path: globalThis.__jaxScatterAtomic = true.
+ * @author  Dan Desjardins (with Claude)
+ * @date    2026-12-08
+ */
+function dcpScatterDet(device, type, { shape: outputShape, axis: indexedAxes, outDim }) {
+  const updateView = View.create(type.inputShapes[0]);
+  const indexViews = type.inputShapes.slice(1).map((shape2) => View.create(shape2));
+  const indexRank = Math.max(...indexViews.map((view) => view.ndim));
+  const N = updateView.size, M = prod(outputShape), WG = 256;
+  const freeUpdateDims = [...range(outDim), ...range(outDim + indexRank, updateView.ndim)];
+  const outputView = View.create(outputShape);
+  let freeDim = 0;
+  const outputIndex = range(outputShape.length).map((outputAxis) => {
+    const indexInput = indexedAxes.indexOf(outputAxis);
+    let coord;
+    if (indexInput === -1) coord = wgslCoordinate("g", updateView, freeUpdateDims[freeDim++]);
+    else coord = `u32(s${indexInput})`;
+    return outputView.strides[outputAxis] === 1 ? coord : `(${coord} * ${outputView.strides[outputAxis]}u)`;
+  }).join(" + ");
+  const loads = indexViews.map((indexView, i) =>
+    `  let s${i} = i32(index_${i}[${wgslBroadcastIndex("g", updateView, indexView, outDim, indexRank)}]);`);
+  const bounds = indexedAxes.map((outputAxis, i) => `s${i} < 0 || s${i} >= ${outputShape[outputAxis]}`);
+  const head = `
+${headerWgsl}
+@group(0) @binding(0) var<storage, read> updates: array<f32>;
+${indexViews.map((_, i) => `@group(0) @binding(${i + 1}) var<storage, read> index_${i}: array<${dtypeToWgsl(type.inputDtypes[i + 1], true)}>;`).join("\n")}
+@group(0) @binding(${type.inputShapes.length}) var<storage, read_write> output: array<f32>;
+@group(1) @binding(0) var<storage, read_write> cnt: array<atomic<u32>>;
+@group(1) @binding(1) var<storage, read_write> off: array<u32>;
+@group(1) @binding(2) var<storage, read_write> slot: array<u32>;
+fn oidx(g: u32) -> i32 {
+${loads.join("\n")}
+  if (${bounds.join(" || ")}) { return -1; }
+  return i32(${outputIndex});
+}
+`;
+  const main = (count, body) => `${head}
+@compute @workgroup_size(${WG})
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let g = gid.x + gid.y * ${gridOffsetY * WG}u;
+  if (g >= ${count}u) { return; }
+${body}
+}`;
+  const C = Math.ceil(M / WG);
+  const scan = `${head}
+var<workgroup> part: array<u32, ${WG}>;
+@compute @workgroup_size(${WG})
+fn main(@builtin(local_invocation_index) t: u32) {
+  let lo = min(t * ${C}u, ${M}u);
+  let hi = min(lo + ${C}u, ${M}u);
+  var s = 0u;
+  for (var i = lo; i < hi; i++) { s += atomicLoad(&cnt[i]); }
+  part[t] = s;
+  workgroupBarrier();
+  if (t == 0u) {
+    var run = 0u;
+    for (var k = 0u; k < ${WG}u; k++) { let v = part[k]; part[k] = run; run += v; }
+    off[${M}u] = run;
+  }
+  workgroupBarrier();
+  var run = part[t];
+  for (var i = lo; i < hi; i++) { let v = atomicLoad(&cnt[i]); off[i] = run; run += v; atomicStore(&cnt[i], 0u); }
+}`;
+  const grid = (n) => calculateGrid(Math.max(1, Math.ceil(n / WG)));
+  const sh = (code, g) => ({ code: code.trim(), numInputs: type.inputShapes.length, numOutputs: 1, hasUniform: false,
+    passes: [{ grid: g }], dcpScratch: [4 * M, 4 * (M + 1), 4 * Math.max(N, 1)] });
+  return [
+    sh(main(M, "  atomicStore(&cnt[g], 0u);"), grid(M)),
+    sh(main(N, "  let o = oidx(g);\n  if (o >= 0) { atomicAdd(&cnt[u32(o)], 1u); }"), grid(N)),
+    sh(scan, [1, 1]),
+    sh(main(N, "  let o = oidx(g);\n  if (o >= 0) { let p = off[u32(o)] + atomicAdd(&cnt[u32(o)], 1u); slot[p] = g; }"), grid(N)),
+    sh(main(M, `  let a = off[g];
+  let b = off[g + 1u];
+  for (var i = a + 1u; i < b; i++) {
+    let v = slot[i];
+    var j = i;
+    loop { if (j <= a || slot[j - 1u] <= v) { break; } slot[j] = slot[j - 1u]; j -= 1u; }
+    slot[j] = v;
+  }
+  var acc = 0.0;
+  for (var k = a; k < b; k++) { acc = acc + updates[slot[k]]; }
+  output[g] = acc;`), grid(M)),
+  ];
+}
+/* scratch buffers shared by an executable's passes, one bind group per pipeline */
+const dcpScratchBufs = new WeakMap();
+function dcpScratchBg(device, exe, pipeline, sizes) {
+  let bufs = dcpScratchBufs.get(exe);
+  if (!bufs) {
+    bufs = sizes.map((n) => device.createBuffer({ size: Math.max(4, Math.ceil(n / 4) * 4), usage: GPUBufferUsage.STORAGE }));
+    dcpScratchBufs.set(exe, bufs);
+  }
+  if (!pipeline.__dcpScratchBg || pipeline.__dcpScratchBufs !== bufs) {
+    pipeline.__dcpScratchBg = device.createBindGroup({ layout: pipeline.getBindGroupLayout(1),
+      entries: bufs.map((buffer, i) => ({ binding: i, resource: { buffer } })) });
+    pipeline.__dcpScratchBufs = bufs;
+  }
+  return pipeline.__dcpScratchBg;
+}

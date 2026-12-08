@@ -962,5 +962,36 @@ async function runWithCacheAsync(cache, key2, thunk) {
   cg.memory.import("env", "memory");`, replace: `  const useRelaxedMadd = globalThis.__jaxRelaxedMadd === true && hasWasmFeature("relaxed-madd") && re?.op === "Add" && tune.exp.dtype === "float32" && tune.exp.op === "Mul";
   const cg = new CodeGenerator();
   cg.memory.import("env", "memory");` });
+  /* scatter-det: float32 scatter-add on WebGPU summed per output in update-index order instead of atomic
+     compare-and-swap (run-to-run differences in the novamac 128 px sampler). Old path: __jaxScatterAtomic = true */
+  P.push({ name: 'scatter-det', find: `function createScatter(device, type, { op, shape: outputShape, axis: indexedAxes, outDim, uniqueIndices }) {
+  const dtype = type.inputDtypes[0];`, replace: require('fs').readFileSync(require('path').join(__dirname, 'scatter-det.inc.js'), 'utf8') +
+    `function createScatter(device, type, { op, shape: outputShape, axis: indexedAxes, outDim, uniqueIndices }) {
+  const dtype = type.inputDtypes[0];
+  if (op === "add" && !uniqueIndices && dtype === "float32" && globalThis.__jaxScatterAtomic !== true)
+    return dcpScatterDet(device, type, { shape: outputShape, axis: indexedAxes, outDim });` });
+  P.push({ name: 'scatter-det-layout', find: `        if (shader.hasUniform) bindGroupLayouts.push(this.device.createBindGroupLayout({ entries: [{
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: {
+            type: "uniform",
+            hasDynamicOffset: true
+          }
+        }] }));
+        return this.device.createPipelineLayout({ bindGroupLayouts });`, replace: `        if (shader.hasUniform) bindGroupLayouts.push(this.device.createBindGroupLayout({ entries: [{
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: {
+            type: "uniform",
+            hasDynamicOffset: true
+          }
+        }] }));
+        if (shader.dcpScratch) bindGroupLayouts.push(this.device.createBindGroupLayout({ entries: shader.dcpScratch.map((_, i) => ({
+          binding: i, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } })) }));
+        return this.device.createPipelineLayout({ bindGroupLayouts });` });
+  P.push({ name: 'scatter-det-bind', find: `      if (uniformBindGroup) passEncoder.setBindGroup(1, uniformBindGroup, [i * uniformAlignment]);
+      passEncoder.dispatchWorkgroups(grid[0], grid[1]);`, replace: `      if (uniformBindGroup) passEncoder.setBindGroup(1, uniformBindGroup, [i * uniformAlignment]);
+      if (shader.dcpScratch) passEncoder.setBindGroup(shader.hasUniform ? 2 : 1, dcpScratchBg(device, exe, pipeline, shader.dcpScratch));
+      passEncoder.dispatchWorkgroups(grid[0], grid[1]);` });
   return P;
 };
