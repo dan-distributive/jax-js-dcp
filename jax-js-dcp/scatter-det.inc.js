@@ -128,22 +128,40 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
       output[o] = acc;
       atomicStore(&cnt[o], 0u);
     }
-  } else if (t == 0u) {
-    for (var i = a + 1u; i < a + k; i++) {
-      let v = slot[i];
-      var j = i;
-      loop { if (j <= a || slot[j - 1u] <= v) { break; } slot[j] = slot[j - 1u]; j -= 1u; }
-      slot[j] = v;
+  } else {
+    // longer than workgroup memory: the same bitonic sort in global scratch, in this output's own region
+    // [2a, 2a + 2k) of sorted (p < 2k, so the padded range fits)
+    var p = 1u;
+    while (p < k) { p = p * 2u; }
+    let z = 2u * a;
+    for (var i = t; i < p; i += ${WG}u) { sorted[z + i] = select(0xffffffffu, slot[a + i], i < k); }
+    storageBarrier();
+    workgroupBarrier();
+    for (var size = 2u; size <= p; size = size * 2u) {
+      for (var stride = size / 2u; stride > 0u; stride = stride / 2u) {
+        for (var i = t; i < p; i += ${WG}u) {
+          let j = i ^ stride;
+          if (j > i) {
+            let x = sorted[z + i];
+            let y = sorted[z + j];
+            if (((i & size) == 0u) == (x > y)) { sorted[z + i] = y; sorted[z + j] = x; }
+          }
+        }
+        storageBarrier();
+        workgroupBarrier();
+      }
     }
-    var acc = 0.0;
-    for (var i = a; i < a + k; i++) { acc = acc + updates[slot[i]]; }
-    output[o] = acc;
-    atomicStore(&cnt[o], 0u);
+    if (t == 0u) {
+      var acc = 0.0;
+      for (var i = 0u; i < k; i++) { acc = acc + updates[sorted[z + i]]; }
+      output[o] = acc;
+      atomicStore(&cnt[o], 0u);
+    }
   }
 }`;
   const grid = (n) => calculateGrid(Math.max(1, Math.ceil(n / WG)));
   const sh = (code, g) => ({ code: code.trim(), numInputs: type.inputShapes.length, numOutputs: 1, hasUniform: false,
-    passes: [{ grid: g }], dcpScratch: [4 * M, 4 * (M + 1), 4 * Math.max(N, 1), 4 * NB, 4 * Math.max(N, 1)] });
+    passes: [{ grid: g }], dcpScratch: [4 * M, 4 * (M + 1), 4 * Math.max(N, 1), 4 * NB, 8 * Math.max(N, 1)] });
   // cnt is all zeros between executions (fresh buffers are zeroed; pass 5 re-zeroes what pass 2 counted)
   return [
     // 1. count the updates landing on each output (integer atomics: order-independent)
@@ -153,8 +171,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
     sh(scan, calculateGrid(NB)),
     // 3. place each update's index somewhere in its output's range (order within the range not yet fixed)
     sh(main(N, "  let o = oidx(g);\n  if (o >= 0) { let p = off[u32(o)] + atomicAdd(&cnt[u32(o)], 1u); slot[p] = g; }"), grid(N)),
-    // 4. many updates per output (average > 64), one workgroup per output: sort the range's update indices (bitonic, in workgroup memory, up to 4096;
-    //    a longer range falls back to a serial insertion sort), then add the updates from 0 in that order
+    // 4. many updates per output (average > 64), one workgroup per output: sort the range's update indices
+    //    (bitonic, in workgroup memory up to 4096, in global scratch beyond), then add the updates from 0 in that order
     //    (XLA CPU's order) and re-zero the count. Cost k log^2 k per output over 256 threads, where a rank
     //    pass costs k^2 (novamac 128 px: ~820 updates per output, 1065024 updates -> 1296 outputs)
     ...(N / Math.max(M, 1) > 64 ? [sh(sortSum, calculateGrid(M))] : [
