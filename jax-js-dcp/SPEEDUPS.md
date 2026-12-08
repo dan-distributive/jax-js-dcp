@@ -179,3 +179,12 @@ Lessons so far:
 - Cost: novamac 16 px on Wasm (laptop), 75.4 -> 76.1 s end to end (noise). Results change in the last bits
   only (final positions vs Python 2.36e-6 -> 2.44e-6 of chain spread).
 - WebGPU unchanged (Wasm code generation only).
+
+## 2026-12-08: jit no longer overflows the stack on long kernel queues, published as 0.1.39
+
+- `jit` patch: `pending.splice(0, 0, ...prevPending)` spread the queued kernels as call arguments and threw
+  "Maximum call stack size exceeded" once a segment queued enough eager kernels (novamac's x86 FFT port on
+  Wasm at 32 px). Now a push loop; kernel order unchanged.
+- Checked with the published novamac-dcp 0.1.0 launcher on T4 WebGPU, live data: 32 px object 7
+  [98747.3046875, 91698.6640625] = 0.1.38. 128 px object 2: 0.1.38 itself is not repeatable on that GPU
+  (chain 2 628473.875 or 628559.3125 run to run), and 0.1.39 gives the same two values.
