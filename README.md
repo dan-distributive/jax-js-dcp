@@ -1,7 +1,7 @@
 # jax-js-dcp
 
 [jax-js](https://github.com/ekzhang/jax-js) packaged for [DCP](https://dcp.dev/) work functions, with patches for
-speed, memory and correctness on WebGPU and wasm. Published on DCP as the package `jax-js` (current: 0.1.39).
+speed, memory and correctness on WebGPU and wasm. Published on DCP as the package `jax-js` (current: 0.1.40).
 
 Write-ups: [Fine-tuning an LLM in a web sandbox](https://people.distributive.network/dandesjardins/jax-js-webgpu/)
 and [From JAX to JavaScript: a supernova sampler on DCP](https://people.distributive.network/dandesjardins/jax-to-javascript/).

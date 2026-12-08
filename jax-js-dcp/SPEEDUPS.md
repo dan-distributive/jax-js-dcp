@@ -188,3 +188,17 @@ Lessons so far:
 - Checked with the published novamac-dcp 0.1.0 launcher on T4 WebGPU, live data: 32 px object 7
   [98747.3046875, 91698.6640625] = 0.1.38. 128 px object 2: 0.1.38 itself is not repeatable on that GPU
   (chain 2 628473.875 or 628559.3125 run to run), and 0.1.39 gives the same two values.
+
+## 2026-12-08: deterministic float32 scatter-add on WebGPU, published as 0.1.40
+
+- Patch `scatter-det` (scatter-det.inc.js): upstream adds scatter updates with an atomic compare-and-swap loop,
+  so the float sum order depends on thread scheduling and the same run gave different results every time
+  (novamac 128 px chains, also 32 px). Now: integer counts, a block prefix sum, placement, then each output's
+  updates in index order (parallel rank for <= 64 per output, a workgroup bitonic sort above) summed from 0.
+  Same order as XLA CPU and the wasm backend: bit-identical to wasm. Old path: `__jaxScatterAtomic = true`.
+- Scatter alone, 50 per call on the T4 (0.1.39 in brackets): [2,8,66564]->[2,8,9,9] 155 ms (534),
+  [2,8,18496]->[2,128,128] 22 ms (10), [2,8,4356]->[2,8,9,9] 12 ms (18).
+- Published novamac-dcp 0.1.1 launcher, T4 WebGPU, live data, 3 runs each: 32 px [98747.3046875,
+  91698.6640625] 3/3 identical, 72.6-73.0 s, 2.52-2.55 GB (0.1.39: 71.5 s, 2.50 GB, varies run to run);
+  128 px [698377.3125, 628559.375] 3/3 identical, 105.9-108.2 s, 3.39-3.49 GB (0.1.39 same VM: 97-107 s,
+  3.39-3.47 GB, varies).
