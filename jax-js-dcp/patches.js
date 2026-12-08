@@ -968,7 +968,10 @@ async function runWithCacheAsync(cache, key2, thunk) {
   const dtype = type.inputDtypes[0];`, replace: require('fs').readFileSync(require('path').join(__dirname, 'scatter-det.inc.js'), 'utf8') +
     `function createScatter(device, type, { op, shape: outputShape, axis: indexedAxes, outDim, uniqueIndices }) {
   const dtype = type.inputDtypes[0];
-  if (op === "add" && !uniqueIndices && dtype === "float32" && globalThis.__jaxScatterAtomic !== true)
+  if (op === "add" && !uniqueIndices && dtype === "float32" && globalThis.__jaxScatterAtomic !== true &&
+    /* updates + index arrays + output + 1 scratch must fit the device's storage-buffer limit (WebGPU guarantees 8);
+       __jaxScatterMaxBuffers lowers the budget to test the atomic fallback */
+    type.inputShapes.length + 2 <= Math.min(device.limits.maxStorageBuffersPerShaderStage, globalThis.__jaxScatterMaxBuffers ?? Infinity))
     return dcpScatterDet(device, type, { shape: outputShape, axis: indexedAxes, outDim });` });
   P.push({ name: 'scatter-det-layout', find: `        if (shader.hasUniform) bindGroupLayouts.push(this.device.createBindGroupLayout({ entries: [{
           binding: 0,
@@ -993,5 +996,23 @@ async function runWithCacheAsync(cache, key2, thunk) {
       passEncoder.dispatchWorkgroups(grid[0], grid[1]);`, replace: `      if (uniformBindGroup) passEncoder.setBindGroup(1, uniformBindGroup, [i * uniformAlignment]);
       if (shader.dcpScratch) passEncoder.setBindGroup(shader.hasUniform ? 2 : 1, dcpScratchBg(device, exe, pipeline, shader.dcpScratch));
       passEncoder.dispatchWorkgroups(grid[0], grid[1]);` });
+  /* gpu-profile (gpu-profile.inc.js): opt-in GPU time and FP32 operation count per kernel (globalThis.__jaxGpuProfile = {}) */
+  P.push({ name: 'gpu-profile', find: `function flushTracingBatch(device, batch) {`,
+    replace: require('fs').readFileSync(require('path').join(__dirname, 'gpu-profile.inc.js'), 'utf8') + `function flushTracingBatch(device, batch) {` });
+  P.push({ name: 'gpu-profile-flush', find: `      for (const entry of entries) emitTrace("webgpu", entry,`,
+    replace: `      for (const entry of entries) if (entry.dcpProf) entry.dcpProf.ns += Number(times[entry.endIndex] - times[entry.beginIndex]); else emitTrace("webgpu", entry,` });
+  P.push({ name: 'gpu-profile-slot', find: `    const slot = maybeAcquireTracingSlot(device);
+    const bindGroup = dcpBindGroup(`, replace: `    const slot = dcpProfOn() ? acquireTracingSlot(device) : maybeAcquireTracingSlot(device);
+    const bindGroup = dcpBindGroup(` });
+  P.push({ name: 'gpu-profile-record', find: `    if (slot) recordTrace(device, slot, source, filteredPasses.length, shader.code);`,
+    replace: `    if (dcpProfOn()) dcpProfRecord(device, slot, source, shader.code);
+    else if (slot) recordTrace(device, slot, source, filteredPasses.length, shader.code);` });
+  P.push({ name: 'gpu-profile-noreplay', find: `  if (!c.ok || isTracing()) return false;`, replace: `  if (!c.ok || isTracing() || dcpProfOn()) return false;` });
+  /* profiling times each dispatch in its own pass; a timestamp batch must never resolve (and destroy its query set)
+     while passes that write it sit in the shared batch encoder, so while profiling every dispatch is encoded and
+     submitted on its own, in order */
+  P.push({ name: 'gpu-profile-nobatch', find: `  const dcpSt = globalThis.__jaxBatchSubmit === false ? null : dcpBatch(device);`,
+    replace: `  const dcpSt = globalThis.__jaxBatchSubmit === false || dcpProfOn() ? null : dcpBatch(device);
+  if (dcpProfOn()) dcpFlush(device);` });
   return P;
 };
