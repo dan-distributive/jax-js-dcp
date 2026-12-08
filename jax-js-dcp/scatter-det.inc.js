@@ -3,15 +3,18 @@
  *          Deterministic float32 scatter-add for WebGPU. jax-js adds every update into the output with an
  *          atomic compare-and-swap loop, so the order of the float additions (and the result bits) depends on
  *          which threads win: the novamac 128 px sampler gave a different chain every run (notes/PARITY.md in
- *          novamac-dcp). Five passes instead, all in integers until the last: clear per-output counts; count
- *          the updates landing on each output; exclusive prefix sum into offsets (one workgroup); place each
- *          update's index in its output's slot range; per output, sort the range by update index and add from
- *          0 in that order (XLA CPU's order: updates in index order). Scratch buffers live in their own bind
- *          group (dcpScratch, made once per executable). Old path: globalThis.__jaxScatterAtomic = true.
+ *          novamac-dcp). Five passes instead, all in integers until the last: count the updates landing on
+ *          each output; exclusive prefix sum into offsets (one workgroup); place each update's index in its
+ *          output's slot range (atomic cursor, order not yet fixed); rank each update by the number of
+ *          smaller indices in its range and write it to that position; per output, add its updates from 0 in
+ *          that order (XLA CPU's order: updates in index order). The last pass re-zeroes the counts, so no
+ *          clear pass is needed. Scratch buffers live in their own bind group (dcpScratch; one grow-only set
+ *          per device, see below). Old path: globalThis.__jaxScatterAtomic = true.
  * @author  Dan Desjardins (with Claude)
  * @date    2026-12-08
  */
 function dcpScatterDet(device, type, { shape: outputShape, axis: indexedAxes, outDim }) {
+  if (Array.isArray(globalThis.__jaxScatterLog)) globalThis.__jaxScatterLog.push({ updates: type.inputShapes[0], out: outputShape });
   const updateView = View.create(type.inputShapes[0]);
   const indexViews = type.inputShapes.slice(1).map((shape2) => View.create(shape2));
   const indexRank = Math.max(...indexViews.map((view) => view.ndim));
@@ -37,6 +40,7 @@ ${indexViews.map((_, i) => `@group(0) @binding(${i + 1}) var<storage, read> inde
 @group(1) @binding(0) var<storage, read_write> cnt: array<atomic<u32>>;
 @group(1) @binding(1) var<storage, read_write> off: array<u32>;
 @group(1) @binding(2) var<storage, read_write> slot: array<u32>;
+@group(1) @binding(3) var<storage, read_write> sorted: array<u32>;
 fn oidx(g: u32) -> i32 {
 ${loads.join("\n")}
   if (${bounds.join(" || ")}) { return -1; }
@@ -72,37 +76,47 @@ fn main(@builtin(local_invocation_index) t: u32) {
 }`;
   const grid = (n) => calculateGrid(Math.max(1, Math.ceil(n / WG)));
   const sh = (code, g) => ({ code: code.trim(), numInputs: type.inputShapes.length, numOutputs: 1, hasUniform: false,
-    passes: [{ grid: g }], dcpScratch: [4 * M, 4 * (M + 1), 4 * Math.max(N, 1)] });
+    passes: [{ grid: g }], dcpScratch: [4 * M, 4 * (M + 1), 4 * Math.max(N, 1), 4 * Math.max(N, 1)] });
+  // cnt is all zeros between executions (fresh buffers are zeroed; pass 5 re-zeroes what pass 2 counted)
   return [
-    sh(main(M, "  atomicStore(&cnt[g], 0u);"), grid(M)),
+    // 1. count the updates landing on each output (integer atomics: order-independent)
     sh(main(N, "  let o = oidx(g);\n  if (o >= 0) { atomicAdd(&cnt[u32(o)], 1u); }"), grid(N)),
+    // 2. exclusive prefix sum of the counts into off (one workgroup); counts reset to 0 for use as cursors
     sh(scan, [1, 1]),
+    // 3. place each update's index somewhere in its output's range (order within the range not yet fixed)
     sh(main(N, "  let o = oidx(g);\n  if (o >= 0) { let p = off[u32(o)] + atomicAdd(&cnt[u32(o)], 1u); slot[p] = g; }"), grid(N)),
+    // 4. rank: an update's final position is the number of updates in its range with a smaller index
+    sh(main(N, `  let o = oidx(g);
+  if (o < 0) { return; }
+  let a = off[u32(o)];
+  let b = off[u32(o) + 1u];
+  var r = 0u;
+  for (var k = a; k < b; k++) { if (slot[k] < g) { r += 1u; } }
+  sorted[a + r] = g;`), grid(N)),
+    // 5. per output: add its updates from 0 in update-index order (XLA CPU's order); re-zero the count
     sh(main(M, `  let a = off[g];
   let b = off[g + 1u];
-  for (var i = a + 1u; i < b; i++) {
-    let v = slot[i];
-    var j = i;
-    loop { if (j <= a || slot[j - 1u] <= v) { break; } slot[j] = slot[j - 1u]; j -= 1u; }
-    slot[j] = v;
-  }
   var acc = 0.0;
-  for (var k = a; k < b; k++) { acc = acc + updates[slot[k]]; }
-  output[g] = acc;`), grid(M)),
+  for (var k = a; k < b; k++) { acc = acc + updates[sorted[k]]; }
+  output[g] = acc;
+  atomicStore(&cnt[g], 0u);`), grid(M)),
   ];
 }
-/* scratch buffers shared by an executable's passes, one bind group per pipeline */
-const dcpScratchBufs = new WeakMap();
+/* Scratch: one grow-only set per device, shared by every scatter-det execution. Safe because the queue runs
+   dispatches in order and pass 1 clears the counts every time (off and slot are fully rewritten). Keyed per
+   executable it reallocated ~1.3 MB and a bind group on every call (novamac: +40% time, +1.4 GB). Each
+   pipeline keeps its bind group until the set grows. */
 function dcpScratchBg(device, exe, pipeline, sizes) {
-  let bufs = dcpScratchBufs.get(exe);
-  if (!bufs) {
-    bufs = sizes.map((n) => device.createBuffer({ size: Math.max(4, Math.ceil(n / 4) * 4), usage: GPUBufferUsage.STORAGE }));
-    dcpScratchBufs.set(exe, bufs);
+  let sc = device.__dcpScratch;
+  if (!sc || sizes.some((n, i) => n > sc.sizes[i])) {
+    const grown = sizes.map((n, i) => Math.max(4, Math.ceil(n / 4) * 4, sc ? sc.sizes[i] : 0));
+    /* the old set is not destroyed here: passes already encoded in the open command encoder still bind it */
+    sc = device.__dcpScratch = { sizes: grown, bufs: grown.map((n) => device.createBuffer({ size: n, usage: GPUBufferUsage.STORAGE })) };
   }
-  if (!pipeline.__dcpScratchBg || pipeline.__dcpScratchBufs !== bufs) {
+  if (pipeline.__dcpScratchBufs !== sc.bufs) {
     pipeline.__dcpScratchBg = device.createBindGroup({ layout: pipeline.getBindGroupLayout(1),
-      entries: bufs.map((buffer, i) => ({ binding: i, resource: { buffer } })) });
-    pipeline.__dcpScratchBufs = bufs;
+      entries: sc.bufs.map((buffer, i) => ({ binding: i, resource: { buffer } })) });
+    pipeline.__dcpScratchBufs = sc.bufs;
   }
   return pipeline.__dcpScratchBg;
 }
