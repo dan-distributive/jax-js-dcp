@@ -969,9 +969,9 @@ async function runWithCacheAsync(cache, key2, thunk) {
     `function createScatter(device, type, { op, shape: outputShape, axis: indexedAxes, outDim, uniqueIndices }) {
   const dtype = type.inputDtypes[0];
   if (op === "add" && !uniqueIndices && dtype === "float32" && globalThis.__jaxScatterAtomic !== true &&
-    /* updates + index arrays + output + 1 scratch must fit the device's storage-buffer limit (WebGPU guarantees 8);
+    /* updates + index arrays + output + 2 scratch must fit the device's storage-buffer limit (WebGPU guarantees 8);
        __jaxScatterMaxBuffers lowers the budget to test the atomic fallback */
-    type.inputShapes.length + 2 <= Math.min(device.limits.maxStorageBuffersPerShaderStage, globalThis.__jaxScatterMaxBuffers ?? Infinity))
+    type.inputShapes.length + 3 <= Math.min(device.limits.maxStorageBuffersPerShaderStage, globalThis.__jaxScatterMaxBuffers ?? Infinity))
     return dcpScatterDet(device, type, { shape: outputShape, axis: indexedAxes, outDim });` });
   P.push({ name: 'scatter-det-layout', find: `        if (shader.hasUniform) bindGroupLayouts.push(this.device.createBindGroupLayout({ entries: [{
           binding: 0,
