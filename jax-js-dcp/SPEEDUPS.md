@@ -202,3 +202,16 @@ Lessons so far:
   91698.6640625] 3/3 identical, 72.6-73.0 s, 2.52-2.55 GB (0.1.39: 71.5 s, 2.50 GB, varies run to run);
   128 px [698377.3125, 628559.375] 3/3 identical, 105.9-108.2 s, 3.39-3.49 GB (0.1.39 same VM: 97-107 s,
   3.39-3.47 GB, varies).
+
+## 2026-12-08: scatter-det fits every WebGPU device, published as 0.1.41
+
+- 0.1.40 bound five scratch buffers: a float scatter-add with 4 index arrays needed 11 storage buffers, past
+  Apple's limit of 10, so that pipeline was invalid on Metal and novamac gave wrong results on Macs (the T4
+  allows more, which is where 0.1.40 was checked). Scratch is now one storage buffer with regions (atomicLoad /
+  atomicStore), 7 buffers in the worst novamac case; a first pass clears the counts; above the device's limit
+  (WebGPU guarantees 8) the atomic kernel is used instead (`__jaxScatterMaxBuffers` lowers the budget to test).
+- Checks: novamac 16 px on Metal no WebGPU errors and final log density = Python (0.1.40: 32218.5 / 34304.0);
+  every novamac scatter shape bit-identical to wasm at the device limit and at a forced limit of 8, the atomic
+  fallback within 6.4e-5 (novamac-dcp tools/repro/scatter-limits.js); T4 pkg-live with novamac-dcp 0.1.1: 32
+  and 128 px 3/3 identical.
+- Cost (idle T4, 128 px): 120 s / 4.31 GB vs 0.1.40 103 s / 3.88 GB, identical results. To win back in 0.1.42.
