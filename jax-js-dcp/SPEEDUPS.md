@@ -224,3 +224,17 @@ Lessons so far:
   (first process on a fresh VM 135 s), 3.9-4.2 GB; same VM 0.1.40 101-102 s 3.6-3.8 GB, 0.1.41 105-106 s
   4.0 GB, all identical results. 32 px 3/3 identical, 65 s, 2.4-2.5 GB. scatter-limits ok at the device limit
   (16) and at 8. The ~0.3 GB above 0.1.40 is not scratch (13 MB at most); open.
+
+## 2026-12-09: jbemmel's WebGPU kernels, published as 0.1.43
+
+- Contributed by jbemmel (Jeroen) in novamac-dcp PRs #1 and #2, ported unchanged as jbemmel.patches.json: overlapping
+  convolution windows computed once; tiled gathered convolutions and their gradients (hoisted index arithmetic,
+  prefetched tiles, vectorized workgroup storage); long reductions with few outputs split across workgroups;
+  unsigned index arithmetic where range analysis proves it safe; FFT butterflies unrolled with float64-rounded
+  twiddles cached per device and transform. Added: `globalThis.__jaxConvReuse` beside `JAX_CONV_REUSE`.
+- His FFT replaced the twiddle table drafted in be97a4d (more accurate and faster): vs a float64 DFT, n=69
+  30.2 -> 1.8 eps (table 3.0), n=136 11.1 -> 1.6 (table 1.9); FFT per op vs XLA in novamac 203.9 -> 12.4 eps
+  at 128 px, 21.4 -> 3.0 at 32 px.
+- Idle T4, novamac-dcp 0.1.1 launcher, live data, 3 runs each: 128 px identical, 86-88 s, 3.2-3.6 GB (0.1.42:
+  102-110 s, 3.9-4.2 GB); 32 px identical, 61-62 s, 2.4-2.7 GB (0.1.42: 65 s). Seeds 1-6 at 32 px 12/12 equal
+  Python; 128 px vs Python chain 2 now exact (4372652.0), positions 3.1e-4 -> 9.2e-5 of the spread.
