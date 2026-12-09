@@ -996,5 +996,36 @@ async function runWithCacheAsync(cache, key2, thunk) {
       passEncoder.dispatchWorkgroups(grid[0], grid[1]);`, replace: `      if (uniformBindGroup) passEncoder.setBindGroup(1, uniformBindGroup, [i * uniformAlignment]);
       if (shader.dcpScratch) passEncoder.setBindGroup(shader.hasUniform ? 2 : 1, dcpScratchBg(device, exe, pipeline, shader.dcpScratch));
       passEncoder.dispatchWorkgroups(grid[0], grid[1]);` });
+  /* fft-gpu-table: the WebGPU FFT computed every twiddle as cos/sin of a float32 angle on the GPU, where relaxed
+     precision gives up to 204 eps of error at 136 points (novamac 128 px, notes/PARITY.md in novamac-dcp). Every
+     angle is +-2 pi k / n for an integer k, so one table of n values, computed in float64 and rounded once, is
+     baked into the shader (n <= 4096; larger sizes keep cos/sin). Off: globalThis.__jaxFftTable = false */
+  P.push({ name: 'fft-gpu-table', find: `  const angleScale = params.inverse ? "6.283185307179586" : "-6.283185307179586";`,
+    replace: `  const angleScale = params.inverse ? "6.283185307179586" : "-6.283185307179586";
+  const dcpTab = globalThis.__jaxFftTable !== false && n <= 4096;
+  const dcpTabDecl = dcpTab ? "const TWC = array<f32, " + n + ">(" + Array.from({ length: n }, (_, k) => dcpF32Lit(Math.cos(2 * Math.PI * k / n))).join(", ") + ");\\n" +
+    "const TWS = array<f32, " + n + ">(" + Array.from({ length: n }, (_, k) => dcpF32Lit(Math.sin(2 * Math.PI * k / n))).join(", ") + ");\\n" : "";
+  const dcpSgn = params.inverse ? "" : "-";` });
+  P.push({ name: 'fft-gpu-table-decl', find: `@group(1) @binding(0) var<uniform> fft_params: FftParams;
+
+fn digit_reversed_index(index: u32) -> u32 {`, replace: `@group(1) @binding(0) var<uniform> fft_params: FftParams;
+\${dcpTabDecl}
+fn digit_reversed_index(index: u32) -> u32 {` });
+  P.push({ name: 'fft-gpu-table-stage', find: `    let angle = \${angleScale} * f32(q * j) / f32(span);
+    let c = cos(angle);
+    let s = sin(angle);`, replace: `\${dcpTab ? \`    let k = (q * j * (\${n}u / span)) % \${n}u;
+    let c = TWC[k];
+    let s = \${dcpSgn}TWS[k];\` : \`    let angle = \${angleScale} * f32(q * j) / f32(span);
+    let c = cos(angle);
+    let s = sin(angle);\`}` });
+  P.push({ name: 'fft-gpu-table-radix', find: `      let angle = \${angleScale} * f32(q * p) / f32(fft_params.radix);
+      let c = cos(angle);
+      let s = sin(angle);`, replace: `\${dcpTab ? \`      let k = (q * p * (\${n}u / fft_params.radix)) % \${n}u;
+      let c = TWC[k];
+      let s = \${dcpSgn}TWS[k];\` : \`      let angle = \${angleScale} * f32(q * p) / f32(fft_params.radix);
+      let c = cos(angle);
+      let s = sin(angle);\`}` });
+  P.push({ name: 'fft-gpu-table-lit', prelude: `function dcpF32Lit(v) { const f = Math.fround(v); return Object.is(f, -0) ? "-0.0" : (Number.isInteger(f) ? f.toFixed(1) : f.toPrecision(9)); }
+` });
   return P;
 };
