@@ -215,3 +215,12 @@ Lessons so far:
   fallback within 6.4e-5 (novamac-dcp tools/repro/scatter-limits.js); T4 pkg-live with novamac-dcp 0.1.1: 32
   and 128 px 3/3 identical.
 - Cost (idle T4, 128 px): 120 s / 4.31 GB vs 0.1.40 103 s / 3.88 GB, identical results. To win back in 0.1.42.
+
+## 2026-12-09: scatter-det scratch without atomics, published as 0.1.42
+
+- Two scratch bindings (atomic counts, plain u32 for offsets/slots/sums/sorted) instead of 0.1.41's single atomic
+  buffer; the clear pass is gone again. 4 index arrays: 8 storage buffers (WebGPU's guaranteed minimum).
+- Idle T4, novamac-dcp 0.1.1 launcher, live data: 128 px 3/3 identical [698377.3125, 628559.375], 102-110 s
+  (first process on a fresh VM 135 s), 3.9-4.2 GB; same VM 0.1.40 101-102 s 3.6-3.8 GB, 0.1.41 105-106 s
+  4.0 GB, all identical results. 32 px 3/3 identical, 65 s, 2.4-2.5 GB. scatter-limits ok at the device limit
+  (16) and at 8. The ~0.3 GB above 0.1.40 is not scratch (13 MB at most); open.
